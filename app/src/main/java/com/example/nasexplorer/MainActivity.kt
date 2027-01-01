@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -81,7 +83,9 @@ class MainActivity : Activity() {
         root.addView(status)
         actions = column()
         root.addView(actions)
-        root.addView(button("Фото и видео из галереи") { openGallery() })
+        root.addView(row(
+            button("Фото и видео из галереи") { openGallery() },
+            button("Отчёт FTP") { reportDialog() }))
         setContentView(root)
 
         val saved = getSharedPreferences("app", MODE_PRIVATE).getString("localRoot", null)
@@ -236,6 +240,17 @@ class MainActivity : Activity() {
                 }
             }
             .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun reportDialog() {
+        val report = FtpLog.text().ifEmpty { "Пока пусто: подключитесь по FTP и повторите действие." }
+        AlertDialog.Builder(this).setTitle("Отчёт FTP").setMessage(report)
+            .setPositiveButton("Копировать") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("FTP", report))
+                toast("Скопировано")
+            }
+            .setNegativeButton("Закрыть", null).show()
     }
 
     // ---------- корневая папка ----------

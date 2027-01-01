@@ -1,11 +1,32 @@
 package com.example.nasexplorer
 
+import org.apache.commons.net.ProtocolCommandEvent
+import org.apache.commons.net.ProtocolCommandListener
 import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPFile
 import org.apache.commons.net.ftp.FTPReply
 import java.io.*
 import java.time.Duration
+
+/** Последние команды и ответы сервера для отчёта. Пароль не записывается. */
+object FtpLog : ProtocolCommandListener {
+    private val lines = ArrayDeque<String>()
+
+    @Synchronized
+    private fun add(line: String) {
+        lines.addLast(line.trim())
+        while (lines.size > 150) lines.removeFirst()
+    }
+
+    @Synchronized
+    fun text() = lines.joinToString("\n")
+
+    override fun protocolCommandSent(e: ProtocolCommandEvent) =
+        add(if (e.command.equals("PASS", true)) "> PASS ***" else "> " + e.message)
+
+    override fun protocolReplyReceived(e: ProtocolCommandEvent) = add("< " + e.message)
+}
 
 class FtpSession(val host: String, val port: Int, private val user: String, private val pass: String) {
     private var shared: FTPClient? = null
@@ -19,6 +40,7 @@ class FtpSession(val host: String, val port: Int, private val user: String, priv
         c.setDataTimeout(Duration.ofSeconds(30))
         c.setControlKeepAliveTimeout(Duration.ofSeconds(60))
         c.listHiddenFiles = true
+        c.addProtocolCommandListener(FtpLog)
         c.connect(host, port)
         if (!FTPReply.isPositiveCompletion(c.replyCode) ||
             !c.login(user.ifEmpty { "anonymous" }, if (user.isEmpty()) "anonymous@" else pass)) {
@@ -83,30 +105,43 @@ class FtpNode(
 
     override fun child(name: String, dir: Boolean) = FtpNode(s, "$remote/$name", dir)
 
+    private val parentDir get() = remote.substringBeforeLast('/').ifEmpty { "/" }
+
+    // часть роутеров разрешает запись только изнутри папки, а не по полному пути
+    private fun enter(c: FTPClient): String {
+        check(c, c.changeWorkingDirectory(parentDir), "Не удалось войти в папку")
+        return name
+    }
+
     private fun check(c: FTPClient, ok: Boolean, what: String) {
         if (!ok) throw IOException("$what: ${c.replyString?.trim()}")
     }
 
-    override fun mkdir() = s.use { check(it, it.makeDirectory(server), "Не удалось создать папку") }
+    override fun mkdir() = s.use { check(it, it.makeDirectory(enter(it)), "Не удалось создать папку") }
 
     override fun createFile() {
         if (exists()) throw IOException("Такой файл уже есть")
-        s.use { check(it, it.storeFile(server, ByteArrayInputStream(ByteArray(0))), "Не удалось создать файл") }
+        s.use { check(it, it.storeFile(enter(it), ByteArrayInputStream(ByteArray(0))), "Не удалось создать файл") }
     }
 
     override fun delete() = s.use {
-        check(it, if (isDir) it.removeDirectory(server) else it.deleteFile(server), "Не удалось удалить $name")
+        val n = enter(it)
+        check(it, if (isDir) it.removeDirectory(n) else it.deleteFile(n), "Не удалось удалить $name")
     }
 
     override fun rename(newName: String, parent: Node) {
-        val target = (parent.child(newName, isDir) as FtpNode).server
-        s.use { check(it, it.rename(server, target), "Не удалось переименовать $name") }
+        val target = parent.child(newName, isDir) as FtpNode
+        s.use {
+            val from = enter(it)
+            val to = if (target.parentDir == parentDir) newName else target.server
+            check(it, it.rename(from, to), "Не удалось переименовать $name")
+        }
     }
 
     // на каждую передачу отдельное соединение: FTP ведёт только одну за раз
     override fun input(): InputStream {
         val c = s.open()
-        val stream = c.retrieveFileStream(server) ?: fail(c, "Не удалось прочитать файл")
+        val stream = c.retrieveFileStream(enter(c)) ?: fail(c, "Не удалось прочитать файл")
         return object : FilterInputStream(stream) {
             override fun close() {
                 try {
@@ -119,7 +154,7 @@ class FtpNode(
 
     override fun output(): OutputStream {
         val c = s.open()
-        val stream = c.storeFileStream(server) ?: fail(c, "Не удалось записать файл")
+        val stream = c.storeFileStream(enter(c)) ?: fail(c, "Не удалось записать файл")
         return object : FilterOutputStream(stream) {
             override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
             override fun close() {
