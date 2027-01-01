@@ -104,7 +104,7 @@ class TransferService : Service() {
         }
 
         // сначала во временный файл, чтобы обрыв связи не оставил битую копию
-        val part = dir.child(".${System.nanoTime()}.part")
+        val part = dir.child("nas-${System.nanoTime()}.part")
         try {
             val total = src.size
             var copied = 0L

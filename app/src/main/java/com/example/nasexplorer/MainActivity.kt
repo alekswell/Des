@@ -171,40 +171,61 @@ class MainActivity : Activity() {
     // ---------- подключение ----------
     private fun connectDialog() {
         val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val smb = RadioButton(this).apply { id = View.generateViewId(); text = "SMB (NAS, Windows)" }
+        val ftp = RadioButton(this).apply { id = View.generateViewId(); text = "FTP" }
+        val type = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; addView(smb); addView(ftp) }
         val host = field("Адрес, например 192.168.1.10", prefs.getString("host", "")!!)
-        val share = field("Общая папка (можно пусто)", prefs.getString("share", "")!!)
+        val port = field("Порт FTP (обычно 21)", prefs.getString("port", "21")!!)
+        port.inputType = InputType.TYPE_CLASS_NUMBER
+        val share = field("Папка (можно пусто)", prefs.getString("share", "")!!)
         val user = field("Логин (пусто = без пароля)", prefs.getString("user", "")!!)
         val pass = field("Пароль", "")
         pass.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        type.setOnCheckedChangeListener { _, id -> port.visibility = if (id == ftp.id) View.VISIBLE else View.GONE }
+        port.visibility = View.GONE
+        type.check(if (prefs.getBoolean("ftp", false)) ftp.id else smb.id)
         val box = column()
-        listOf(host, share, user, pass).forEach { box.addView(it) }
-        AlertDialog.Builder(this).setTitle("Сетевое хранилище (SMB)").setView(box)
+        listOf(type, host, port, share, user, pass).forEach { box.addView(it) }
+        AlertDialog.Builder(this).setTitle("Сетевое хранилище").setView(box)
             .setPositiveButton("Подключить") { _, _ ->
-                val h = host.text.toString().trim()
+                val isFtp = ftp.isChecked
+                val h = host.text.toString().trim().substringAfter("://").trimEnd('/')
                 if (h.isEmpty()) return@setPositiveButton toast("Введите адрес")
-                val s = share.text.toString().trim().trim('/')
+                val p = port.text.toString().toIntOrNull() ?: 21
+                val sh = share.text.toString().trim().trim('/')
                 val u = user.text.toString().trim()
                 val pw = pass.text.toString()
-                prefs.edit().putString("host", h).putString("share", s).putString("user", u).apply()
+                prefs.edit().putBoolean("ftp", isFtp).putString("host", h).putString("port", p.toString())
+                    .putString("share", sh).putString("user", u).apply()
                 status.text = "Подключение…"
                 io.execute {
                     try {
-                        val props = Properties()
-                        props["jcifs.smb.client.minVersion"] = "SMB202"
-                        props["jcifs.smb.client.maxVersion"] = "SMB311"
-                        props["jcifs.smb.client.responseTimeout"] = "30000"
-                        val base = BaseContext(PropertyConfiguration(props))
-                        val ctx = if (u.isEmpty()) base.withGuestCrendentials()
-                            else base.withCredentials(NtlmPasswordAuthenticator("", u, pw))
-                        val rootNode = SmbNode("smb://$h/" + if (s.isEmpty()) "" else "$s/", ctx)
+                        val rootNode: Node
+                        val make: (String) -> Node
+                        if (isFtp) {
+                            val session = FtpSession(h, p, u, pw)
+                            val prefix = "ftp://$h:$p"
+                            make = { FtpNode(session, it.removePrefix(prefix).trimEnd('/'), true) }
+                            rootNode = make(prefix + if (sh.isEmpty()) "/" else "/$sh/")
+                        } else {
+                            val props = Properties()
+                            props["jcifs.smb.client.minVersion"] = "SMB202"
+                            props["jcifs.smb.client.maxVersion"] = "SMB311"
+                            props["jcifs.smb.client.responseTimeout"] = "30000"
+                            val base = BaseContext(PropertyConfiguration(props))
+                            val ctx = if (u.isEmpty()) base.withGuestCrendentials()
+                                else base.withCredentials(NtlmPasswordAuthenticator("", u, pw))
+                            make = { SmbNode(it, ctx) }
+                            rootNode = make("smb://$h/" + if (sh.isEmpty()) "" else "$sh/")
+                        }
                         rootNode.list()
                         // сохранённая корневая папка, если она внутри этого подключения и ещё открывается
                         val chosen = prefs.getString("remoteRoot", null)
                             ?.takeIf { it.startsWith(rootNode.path) }
-                            ?.let { SmbNode(it, ctx) }
+                            ?.let { make(it) }
                             ?.takeIf { node -> runCatching { node.list() }.isSuccess }
                         runOnUiThread {
-                            if (clipboard.any { it is SmbNode }) clipboard = emptyList()
+                            if (clipboard.any { it !is LocalNode }) clipboard = emptyList()
                             shareRoot = rootNode
                             remote.clear(); remote.add(chosen ?: rootNode); status.text = "Подключено"; switchTo(true)
                         }
@@ -398,7 +419,7 @@ class MainActivity : Activity() {
         val video = ext in listOf("mp4", "mkv", "mov", "webm", "3gp")
         val isLocal = e.node is LocalNode
         // из сети берём только небольшие фото, чтобы список не тормозил
-        if (!(image && (isLocal || e.size < 8_000_000)) && !(video && isLocal)) return
+        if (!(image && (isLocal || (e.node is SmbNode && e.size < 8_000_000))) && !(video && isLocal)) return
         view.tag = key
         thumbs.execute {
             val bmp = runCatching {
