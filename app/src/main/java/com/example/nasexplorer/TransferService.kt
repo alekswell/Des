@@ -21,6 +21,8 @@ class TransferService : Service() {
 
     private var done = 0
     private var skipped = 0
+    private val written = mutableSetOf<String>()
+    private var denied = false
     private val errors = mutableListOf<String>()
     private var lastUpdate = 0L
     private val ui = Handler(Looper.getMainLooper())
@@ -31,7 +33,7 @@ class TransferService : Service() {
         if (intent?.action == "cancel") { cancelled = true; return START_NOT_STICKY }
         val j = job
         if (j == null || running) return START_NOT_STICKY
-        running = true; cancelled = false; done = 0; skipped = 0; errors.clear()
+        running = true; cancelled = false; done = 0; skipped = 0; errors.clear(); written.clear(); denied = false
 
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Передача файлов", NotificationManager.IMPORTANCE_LOW))
@@ -50,9 +52,9 @@ class TransferService : Service() {
         Thread {
             try {
                 for (item in j.items) {
-                    if (cancelled) break
+                    if (cancelled || denied) break
                     try { transfer(item, j.target, j) }
-                    catch (e: Exception) { errors += "${item.name}: ${e.message}" }
+                    catch (e: Exception) { fail(item, e) }
                 }
             } finally {
                 if (wake.isHeld) wake.release()
@@ -71,7 +73,7 @@ class TransferService : Service() {
     }
 
     private fun transfer(src: Node, dir: Node, j: Job) {
-        if (cancelled) return
+        if (cancelled || denied) return
         var target = dir.child(src.name, src.isDir)
         // сам в себя копировать нельзя: при замене это уничтожило бы оригинал
         val from = src.path.trimEnd('/')
@@ -87,12 +89,15 @@ class TransferService : Service() {
             else if (!isFolder(dir, src.name)) throw Exception("здесь уже есть файл с таким именем")
             src.list().forEach {
                 try { transfer(it, target, j) }
-                catch (e: Exception) { errors += "${it.name}: ${e.message}" }
+                catch (e: Exception) { fail(it, e) }
             }
             // исходную папку убираем, только если из неё всё переехало
             if (j.move && !cancelled && src.list().isEmpty()) src.delete()
             return
         }
+
+        // одноимённые файлы из разных папок (из галереи) не должны затирать друг друга
+        if (target.path in written) target = freeName(dir, src)
 
         if (target.exists()) {
             if (isFolder(dir, src.name)) throw Exception("здесь уже есть папка с таким именем")
@@ -129,8 +134,19 @@ class TransferService : Service() {
         }
         if (target.exists()) target.delete()
         part.rename(target.name, dir)
+        written.add(target.path)
         if (j.move) src.delete()
         done++
+    }
+
+    private fun fail(item: Node, e: Exception) {
+        val text = e.message.orEmpty()
+        // запрет записи будет для всех файлов, дальше пробовать незачем
+        if (text.contains("550") && text.contains("denied", true) || text.contains("Access is denied", true)) {
+            denied = true
+            errors += "Сервер запрещает запись или удаление. Проверьте в настройках роутера или NAS, " +
+                "что у этого логина есть право на запись. Ответ сервера: $text"
+        } else errors += "${item.name}: $text"
     }
 
     private fun isFolder(dir: Node, name: String) =

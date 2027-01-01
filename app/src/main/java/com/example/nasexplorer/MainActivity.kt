@@ -81,6 +81,7 @@ class MainActivity : Activity() {
         root.addView(status)
         actions = column()
         root.addView(actions)
+        root.addView(button("Фото и видео из галереи") { openGallery() })
         setContentView(root)
 
         val saved = getSharedPreferences("app", MODE_PRIVATE).getString("localRoot", null)
@@ -325,13 +326,40 @@ class MainActivity : Activity() {
     private fun paste() {
         val target = stack.lastOrNull() ?: return
         if (TransferService.running) return toast("Дождитесь окончания текущей передачи")
+        startTransfer(clipboard, target, moving) { clipboard = emptyList(); updateActions() }
+    }
+
+    private fun startTransfer(items: List<Node>, target: Node, move: Boolean, started: () -> Unit) {
         val options = arrayOf("Пропустить", "Заменить", "Сохранить оба")
         AlertDialog.Builder(this).setTitle("Если файл уже есть:")
             .setItems(options) { _, i ->
-                TransferService.job = Job(clipboard, target, moving, Conflict.values()[i])
+                TransferService.job = Job(items, target, move, Conflict.values()[i])
                 startForegroundService(Intent(this, TransferService::class.java))
-                clipboard = emptyList(); updateActions()
+                started()
             }.show()
+    }
+
+    // ---------- галерея ----------
+    private var galleryTarget: Node? = null
+
+    private fun openGallery() {
+        if (TransferService.running) return toast("Дождитесь окончания текущей передачи")
+        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+            return open(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")))
+        }
+        // файлы попадут в папку, которая открыта сейчас
+        galleryTarget = stack.lastOrNull()
+        startActivityForResult(Intent(this, GalleryActivity::class.java), 2)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        val target = galleryTarget ?: return
+        if (request != 2 || result != RESULT_OK) return
+        val items = GalleryActivity.picked.map { LocalNode(File(it)) }
+        GalleryActivity.picked = emptyList()
+        startTransfer(items, target, GalleryActivity.move) {}
     }
 
     private fun createDialog() {
